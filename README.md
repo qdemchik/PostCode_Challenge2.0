@@ -173,7 +173,7 @@ npm run test:cross-browser
 | --- | --- |
 | Видеопрезентация | [Запись рабочего прототипа с комментариями](artifacts/postcode-demo.webm), [сценарий расширенного показа](docs/video-script.md) |
 | Кликабельный прототип Figma | [PostCode Challenge 2.0](https://www.figma.com/design/uu6oY22T8SQauWyp4eRyP1/PostCode-Challenge-2.0?t=AhJ6DqEYvIO61FK4-1) |
-| Стенд | [Локальный запуск](#быстрый-старт). URL публичного стенда пока отсутствует. |
+| Стенд | [Работающий веб-прототип](https://postcode-challenge-production.up.railway.app/) · [Локальный запуск](#быстрый-старт) |
 
 ### Развёртывание
 
