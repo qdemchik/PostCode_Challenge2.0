@@ -92,6 +92,18 @@ export default function ScanPage() {
   }, [draftKey, code, review, draftFields, fastMode]);
 
   useEffect(() => {
+    const savedReview = draft?.review;
+    if (!savedReview || savedReview.containerId) return;
+    let active = true;
+    void api.getShipment(savedReview.barcode).then((shipment) => {
+      if (!active || inFlight.current || !shipment.containerId) return;
+      setLastShipment(shipment);
+      setReview((current) => current === savedReview ? null : current);
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [draft, setLastShipment]);
+
+  useEffect(() => {
     if (review && !busy) {
       if (target) {
         labelRef.current?.focus();
@@ -301,7 +313,7 @@ export default function ScanPage() {
         title: result.container?.kind === 'группа РПО' ? 'Зарегистрировано в группе РПО'
           : result.createdNew ? 'Новая ёмкость + вложение' : 'Вложено',
         message: `${barcode} → ${result.container?.id}`,
-        hint: result.createdNew
+        hint: Object.keys(changes).length ? 'Изменение записано в журнал, источнику не передаётся.' : result.createdNew
           ? 'Система создала ёмкость под направление'
           : result.container?.id === shipment.preAssignedContainerId
             ? 'Использована pre-assigned ёмкость'
@@ -618,7 +630,7 @@ export default function ScanPage() {
       {review && (
         <form className="card stack" onSubmit={confirmShipment} onChange={(event) => {
           const field = event.target as HTMLInputElement;
-          if (field.name && field.name !== 'containerLabel') setDraftFields((current) => ({
+          if (field.name && field.name !== 'containerLabel' && field.name !== 'operatorRoute') setDraftFields((current) => ({
             ...current, [field.name]: field.type === 'checkbox' ? (field.checked ? 'on' : '') : field.value,
           }));
           if (target && field.name !== 'containerLabel') setTarget(null);
@@ -696,7 +708,8 @@ export default function ScanPage() {
             </details>
             <div className="review-fields">
               <label>Направление для вложения
-                <select name="operatorRoute" value={draftFields.operatorRoute ?? ''} disabled={busy}>
+                <select name="operatorRoute" value={draftFields.operatorRoute ?? ''} disabled={busy}
+                  onChange={(event) => setDraftFields((current) => ({ ...current, operatorRoute: event.target.value }))}>
                   <option value="">Выберите направление</option>
                   {review.routingDetails.candidates.map((route) => (
                     <option key={routeKey(route)} value={routeKey(route)}>

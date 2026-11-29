@@ -1,0 +1,8 @@
+.git
+node_modules
+server/dist
+web/dist
+artifacts
+data/session-state.json
+data/session-state.json.*.tmp
+**/*.tsbuildinfo

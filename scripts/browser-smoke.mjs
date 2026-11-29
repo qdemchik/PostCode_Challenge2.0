@@ -6,10 +6,10 @@ import {pathToFileURL} from 'node:url';
 import {tmpdir} from 'node:os';
 import {join, resolve, sep} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
+import {chromium, firefox, webkit} from 'playwright';
 const tempRoot=resolve(tmpdir());
 const dir=resolve(mkdtempSync(join(tempRoot,'postcode-browser-')));
 const port=39000+Math.floor(Math.random()*3000);
-const debugPort=port+1;
 const base='http://127.0.0.1:'+port;
 const child=spawn(process.execPath,['server/dist/index.js'],{
  env:{...process.env,PORT:String(port+2),POSTCODE_SESSION_FILE:join(dir,'state.json')},windowsHide:true,stdio:'ignore'
@@ -36,13 +36,12 @@ const http=createServer(async(req,res)=>{
   res.writeHead(200,{'Content-Type':{js:'text/javascript',css:'text/css',html:'text/html'}[ext]}).end(readFileSync(path));
  }catch(e){res.writeHead(500).end(String(e));}
 });
-let edge,ws;
+let browser;
 async function wait(action, label){
  const end=Date.now()+8500; let last; while(Date.now()<end){try{const result=await action();if(result)return result;}catch(e){last=e;} await delay(8);} if(last)console.error(last.message);
  throw Error('Timed out: '+label);
 }
 async function checkBrowserEngines() {
- const { firefox, webkit } = await import('playwright');
  for (const [name, engine] of Object.entries({ firefox, webkit })) {
   const browser = await engine.launch();
   try {
@@ -76,28 +75,13 @@ try{
  if (process.argv.includes('--cross-browser')) {
   await checkBrowserEngines();
  } else {
- edge=spawn(process.env.BROWSER_PATH ?? 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',[
-  '--headless=new','--window-size=1440,1000','--disable-gpu','--no-first-run','--no-default-browser-check',
-  '--user-data-dir='+join(dir,'edge'),'--remote-debugging-port='+debugPort,'about:blank'
- ],{windowsHide:true,stdio:'ignore'});
- edge.on('error', (error) => console.error('Не удалось запустить браузер. Проверьте BROWSER_PATH.', error.message));
- const target=await wait(async()=>{
-  if(edge.exitCode!==null)throw Error('Browser exited '+edge.exitCode);
-  const all=await(await fetch('http://127.0.0.1:'+debugPort+'/json/list')).json();
-  return all.find(x=>x.type==='page');
- },'Edge CDP');
- console.log('Browser connected'); ws=new WebSocket(target.webSocketDebuggerUrl);
- await new Promise((yes,no)=>{ws.addEventListener('open',yes,{once:true});ws.addEventListener('error',no,{once:true});});
- let seq=0;const pending=new Map();
- ws.addEventListener('message',({data})=>{const reply=JSON.parse(data);const resolve=pending.get(reply.id);if(resolve){pending.delete(reply.id);resolve(reply);}});
- async function cdp(method,params={}){
-  const id=++seq;
-  const result=new Promise(done=>pending.set(id,done));
-  ws.send(JSON.stringify({id,method,params}));
-  const timeout=setTimeout(()=>{ pending.get(id)?.({error:{message:'CDP timeout '+method}}); pending.delete(id); },4000); const reply=await result; clearTimeout(timeout);
-  if(reply.error)throw Error(reply.error.message);
-  return reply.result;
- }
+ browser = await chromium.launch(process.env.BROWSER_PATH
+  ? { executablePath: process.env.BROWSER_PATH }
+  : { channel: process.platform === 'win32' ? 'msedge' : undefined });
+ const context = await browser.newContext({ viewport: { width: 1440, height: 1000 } });
+ const page = await context.newPage();
+ const session = await context.newCDPSession(page);
+ const cdp = (method, params) => session.send(method, params);
  async function evaluate(expression){
   const v=await cdp('Runtime.evaluate',{expression,returnByValue:true});
   if(v.exceptionDetails)throw Error(JSON.stringify(v.exceptionDetails));
@@ -109,7 +93,7 @@ try{
  }
  const button=(selector,text)=>'Array.from(document.querySelectorAll('+JSON.stringify(selector)+')).find(b=>!b.disabled&&b.textContent.includes('+JSON.stringify(text)+'))';
  const navigate=async path=>{await cdp('Page.navigate',{url:base+path});await wait(()=>evaluate('location.pathname==='+JSON.stringify(path)+'&&document.readyState==="complete"'),'route '+path);};
- console.log('WebSocket connected'); await navigate('/scan');
+ console.log('Browser connected'); await navigate('/scan');
  await wait(()=>evaluate('Boolean(document.querySelector("#scan"))'),'scan screen');
  await evaluate('(()=>{const i=document.querySelector("#scan");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(i,"IN261116000001");i.dispatchEvent(new Event("input",{bubbles:true}));})()');
  await click(button('button','Найти отправление'),'lookup');
@@ -130,6 +114,7 @@ try{
   const data=await(await fetch(base+'/api/shipments/IN261116000001')).json();
   return data.status==='placed'&&data;
  },'assignment');
+ await page.getByRole('heading', { name: 'Проверка отправления' }).waitFor({ state: 'hidden' });
  await navigate('/containers');
  await click(button('button',shipment.containerId),'container selection');
  await click(button('button','Изменить реквизиты'),'edit packaging');
@@ -195,11 +180,7 @@ try{
 
  await navigate('/scan');
  await wait(() => evaluate('Boolean(document.querySelector("#scan"))'), 'scan screen for missing item');
- await evaluate(`(() => {
-  const input = document.querySelector('#scan');
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'IN999999999999');
-  input.dispatchEvent(new Event('input', { bubbles: true }));
- })()`);
+ await page.locator('#scan').fill('IN999999999999');
  await click(button('button', 'Найти отправление'), 'look up unknown identifier');
  await wait(() => evaluate('Boolean(document.querySelector(".toast.error"))'), 'unknown shipment feedback');
 
@@ -228,7 +209,7 @@ try{
    })()`), 'responsive layout ' + width + 'px ' + path);
   }
  }
- await cdp('Emulation.clearDeviceMetricsOverride');
+ await cdp('Emulation.setDeviceMetricsOverride', { width: 1440, height: 1000, deviceScaleFactor: 1, mobile: false });
  console.log('Responsive layout verified at 320, 390 and 768 CSS pixels');
 
  const tripSelector = '.trip-picker [data-trip-id][aria-pressed="true"]';
@@ -246,6 +227,7 @@ try{
  await wait(() => evaluate(`(() => {
    const grid = document.querySelector('.grid-4');
    if (!grid) return false;
+   const main = document.querySelector('.app-main').getBoundingClientRect();
    const cards = [...grid.children].map((card) => card.getBoundingClientRect());
    const near = (a, b) => Math.abs(a - b) < 1;
    const buttons = [...document.querySelectorAll('.page-stack .btn')].map((button) => button.getBoundingClientRect());
@@ -253,7 +235,7 @@ try{
    return actions.length === 2 && near(actions[0].top, actions[1].top) && actions[0].right < actions[1].left
      && buttons.length > 1 && buttons.every((button) => near(button.width, 240) && near(button.height, 48))
      && cards.length === 4 && cards.every((card) => near(card.top, cards[0].top))
-     && near(cards[0].left, 50) && near(document.documentElement.clientWidth - cards[3].right, 50)
+     && near(cards[0].left - main.left, 50) && near(main.right - cards[3].right, 50)
      && cards.slice(1).every((card, index) => near(card.left - cards[index].right, 40))
      && !document.querySelector('.trip-picker select, .logo-mark');
  })()`), 'four-column desktop grid');
@@ -474,7 +456,7 @@ try{
  }
  }
 }finally{
- ws?.close();edge?.kill();child.kill();http.close();
+ await browser?.close();child.kill();http.close();
  http.closeAllConnections(); await delay(750);
  if(dir.startsWith(tempRoot+sep+'postcode-browser-'))try{rmSync(dir,{recursive:true,force:true,maxRetries:2});}catch{}
 }
