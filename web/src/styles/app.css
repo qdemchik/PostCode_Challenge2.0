@@ -108,7 +108,6 @@
 
 .btn-primary {
   background: var(--accent);
-  color: #fff;
 }
 
 .btn-primary:hover {
@@ -118,7 +117,6 @@
 .btn-danger {
   background: var(--error-muted);
   border-color: var(--error);
-  color: var(--error);
 }
 
 .btn-ghost {
@@ -128,10 +126,6 @@
 
 .demo-reset {
   margin-top: var(--space-4);
-}
-
-.demo-reset-button {
-  color: var(--danger-text);
 }
 
 .demo-reset p {

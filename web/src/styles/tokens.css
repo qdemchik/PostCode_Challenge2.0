@@ -10,7 +10,6 @@
   --text-secondary: #9ca3af;
   --text-muted: #6b7280;
   --error: #f63b54;
-  --danger-text: #fca5a5;
   --error-muted: rgba(246, 59, 84, 0.15);
   --success: #22c55e;
   --success-muted: rgba(34, 197, 94, 0.15);
@@ -104,7 +103,6 @@ a {
   border-radius: 999px;
   font-size: 12px;
   font-weight: 600;
-  background: var(--bg-elevated);
   border: 1px solid var(--border);
 }
 

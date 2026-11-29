@@ -2,13 +2,14 @@ import type {
   Shipment,
   Container,
   ContainerCategory,
+  ContainerKind,
   AssignResult,
 } from '../types/index.js';
 import { getState, addAudit } from './store.js';
 import { makeDocumentId } from '../utils/id.js';
-import { withDispatchDetails } from './routing.js';
+import { dispatchRefusal, withDispatchDetails } from './routing.js';
 import { resolveReview } from './review.js';
-import { canPackShipments, containerMassLimit, packagingModel } from '../reference/packaging.js';
+import { canPackShipments, containerMassLimit, packaging, packagingModel } from '../reference/packaging.js';
 import { computeMarks } from '../reference/marks.js';
 import { canNestContainer } from '../reference/containerNesting.js';
 
@@ -45,11 +46,11 @@ function defaultCategory(shipment: Pick<Shipment, 'kind' | 'category'>): Contain
   return 'Сборная';
 }
 
-export function createContainerForShipment(s: Pick<Shipment, 'kind' | 'category' | 'directionContainer' | 'directionWaybill'>, opsIndex = '114000', tripId?: string): Container {
+export function createContainerForShipment(s: Pick<Shipment, 'kind' | 'category' | 'directionContainer' | 'directionWaybill'>,
+  opsIndex = '114000', tripId?: string, kind: ContainerKind = 'мешок', model?: string): Container {
   const group = groupOfKind(s.kind);
   // ДОПУЩЕНИЕ: сохраняем брезентовый мешок как типовую тару автоматического подбора.
-  const kind = 'мешок';
-  const pack = packagingModel(kind)!;
+  const pack = packagingModel(kind, model)!;
   const state = getState();
   const id = makeDocumentId(opsIndex, [...Object.keys(state.containers), ...Object.keys(state.waybills)]);
   const container: Container = {
@@ -75,6 +76,20 @@ export function createContainerForShipment(s: Pick<Shipment, 'kind' | 'category'
   return container;
 }
 
+function suitablePackaging(shipment: Shipment) {
+  const group = groupOfKind(shipment.kind);
+  const kinds: ContainerKind[] = ['мешок', 'коробка', 'ящик', 'мешок М', 'контейнер', 'паллета'];
+  if (!shipment.markFlags?.oversized) {
+    for (const kind of kinds) {
+      if (!canPackShipments(kind, group, [shipment])) continue;
+      const model = packaging[kind].models.find((option) => option.available !== false &&
+        shipment.weightGrams + option.tareGrams <= containerMassLimit({ kind, group, packagingModel: option.name }, [shipment]));
+      if (model) return { kind, model: model.name };
+    }
+  }
+  if (canPackShipments('группа РПО', group, [shipment])) return { kind: 'группа РПО' as const, model: '—' };
+}
+
 /** Pre-assignment: группируем eligible-отправления по направлению и создаём черновые ёмкости */
 export function preAssignContainers(tripId?: string): { containersCreated: number; assigned: number } {
   const state = getState();
@@ -85,6 +100,7 @@ export function preAssignContainers(tripId?: string): { containersCreated: numbe
     if (!s.isEligibleForDispatch) continue;
     if (s.containerId) continue;
     if (s.routingIssue) continue;
+    if (suitablePackaging(s)?.kind !== 'мешок') continue;
     const key = `${s.directionContainer}|${s.directionWaybill}|${groupOfKind(s.kind)}|${defaultCategory(s)}`;
     if (!byDir.has(key)) byDir.set(key, []);
     byDir.get(key)!.push(s);
@@ -119,6 +135,7 @@ export function preAssignContainers(tripId?: string): { containersCreated: numbe
 function compatibleContainers(s: Shipment, tripId?: string): Container[] {
   const group = groupOfKind(s.kind);
   const category = defaultCategory(s);
+  const virtual = suitablePackaging(s)?.kind === 'группа РПО';
   const documented = new Set(Object.values(getState().waybills).filter((w) => w.status !== 'cancelled').flatMap((w) => w.containerIds));
   return Object.values(getState().containers).filter(
     (c) =>
@@ -131,6 +148,8 @@ function compatibleContainers(s: Shipment, tripId?: string): Container[] {
       c.waybillDirectionId === s.directionWaybill &&
       c.group === group &&
       c.category === category &&
+      (c.kind === 'группа РПО') === virtual &&
+      (!s.markFlags?.oversized || virtual) &&
       fitsContainer(c, [...containerContents(c), s])
   );
 }
@@ -270,9 +289,9 @@ export function transferShipment(barcode: string, fromId: string, toId?: string)
   if (from.status !== 'open' || Object.values(state.waybills).some((w) => w.status !== 'cancelled' && w.containerIds.includes(fromId))) {
     return { ok: false, errorCode: 'CONTAINER_CLOSED', errorMessage: 'Исходная ёмкость недоступна для изменений.' };
   }
-  const to = toId
-    ? transferTargets(barcode, fromId).find((container) => container.id === toId)
-    : createContainerForShipment(shipment, from.opsIndex, from.tripId);
+  const pack = !toId ? suitablePackaging(shipment) : undefined;
+  const to = toId ? transferTargets(barcode, fromId).find((container) => container.id === toId)
+    : pack ? createContainerForShipment(shipment, from.opsIndex, from.tripId, pack.kind, pack.model) : undefined;
   if (!to || to.shipmentIds.includes(barcode) || !fitsContainer(to, [...containerContents(to), shipment])) {
     return { ok: false, errorCode: 'TARGET_UNAVAILABLE', errorMessage: 'Выбранная ёмкость недоступна или в ней недостаточно места.' };
   }
@@ -295,7 +314,7 @@ export function transferShipment(barcode: string, fromId: string, toId?: string)
   return { ok: true, shipment, container: to, createdNew: !toId };
 }
 
-export function assignShipment(barcode: string, tripId?: string): AssignResult {
+export function assignShipment(barcode: string, tripId?: string, placement?: { preview?: boolean; confirmedContainerId?: string }): AssignResult {
   const state = getState();
   const stored = state.shipments[barcode];
 
@@ -323,8 +342,8 @@ export function assignShipment(barcode: string, tripId?: string): AssignResult {
       ok: false,
       shipment: s,
       errorCode: 'NOT_ELIGIBLE',
-      errorMessage: 'Отправление не подлежит отправке (срок хранения не истёк)',
-      actionHint: 'Дождитесь истечения срока хранения или верните в кладовую.',
+      errorMessage: dispatchRefusal(s),
+      actionHint: 'Уточните статус отправления в источнике.',
     };
   }
 
@@ -346,7 +365,7 @@ export function assignShipment(barcode: string, tripId?: string): AssignResult {
       errorMessage: s.routingIssue === 'ROUTE_AMBIGUOUS'
         ? 'По плану найдено несколько направлений.'
         : 'В плане нет подходящего направления.',
-      actionHint: 'Проверьте индекс и реквизиты отправления. При необходимости передайте его на разбор.',
+      actionHint: 'Проверьте реквизиты и при необходимости выберите направление вручную.',
     };
   }
 
@@ -354,19 +373,25 @@ export function assignShipment(barcode: string, tripId?: string): AssignResult {
   let createdNew = false;
 
   if (!container) {
-    container = createContainerForShipment(s, '114000', tripId);
-    if (!fitsContainer(container, [s])) {
+    const pack = suitablePackaging(s);
+    container = pack ? createContainerForShipment(s, '114000', tripId, pack.kind, pack.model) : null;
+    if (!container || !fitsContainer(container, [s])) {
       return {
         ok: false,
         shipment: s,
         errorCode: 'OVERWEIGHT',
-        errorMessage: 'Отправление превышает допустимую массу стандартной ёмкости.',
-        actionHint: 'Проверьте указанную массу или подберите ёмкость большей вместимости.',
+        errorMessage: 'Для отправления нет подходящей ёмкости по массе или габаритам.',
+        actionHint: 'Проверьте массу и отметку о габаритах.',
       };
     }
-    state.containers[container.id] = container;
     createdNew = true;
   }
+  if (placement?.confirmedContainerId && (createdNew || placement.confirmedContainerId !== container.id)) {
+    return { ok: false, shipment: s, errorCode: 'WRONG_CONTAINER',
+      errorMessage: 'Ярлык не совпал с ожидаемой ёмкостью. Проверьте номер или запросите ёмкость заново.' };
+  }
+  if (createdNew) state.containers[container.id] = container;
+  if (placement?.preview) return { ok: true, shipment: s, container, createdNew };
 
   // вложение
   container.shipmentIds.push(s.barcode);

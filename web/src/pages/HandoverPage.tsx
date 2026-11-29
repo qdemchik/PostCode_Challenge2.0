@@ -1,13 +1,17 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import type { Container, Waybill } from '../../../server/src/types/index';
-import { api } from '../api/client';
+import { api, currentTripId } from '../api/client';
 import { readDraft, saveDraft } from '../sessionDraft';
+import { pendingScans, useScanResults } from '../scanResults';
 
 export default function HandoverPage() {
   const { id } = useParams();
   const draftKey = `postcode.handover.${id ?? ''}`;
   const [waybill, setWaybill] = useState<(Waybill & { containers: Container[] }) | null>(null);
+  const scanTripId = waybill ? waybill.tripId ?? '' : currentTripId();
+  const scanResults = useScanResults(scanTripId);
+  const unanswered = Object.values(scanResults).filter((result) => result === 'pending').length;
   const [scanned, setScanned] = useState<string[]>([]);
   const [code, setCode] = useState('');
   const [message, setMessage] = useState('');
@@ -70,7 +74,7 @@ export default function HandoverPage() {
   };
 
   const handover = async () => {
-    if (!waybill || !ready || !expected.size || missing.length || unexpected.length || busy) return;
+    if (!waybill || !ready || !expected.size || missing.length || unexpected.length || busy || pendingScans(scanTripId).length) return;
     setBusy(true);
     setError('');
     try {
@@ -91,6 +95,7 @@ export default function HandoverPage() {
         <Link className="btn btn-ghost" to="/finish">К завершению</Link>
       </div>
       {error && <p role="alert">{error}</p>}
+      {ready && !!unanswered && <p role="alert">Передача заблокирована: {unanswered} ШПИ без ответа в этом рейсе.</p>}
       {planMismatch && <Link to="/trip-plan">Открыть план рейса</Link>}
       {!waybill && !error && <p role="status">Загрузка накладной…</p>}
       {waybill && (
@@ -143,7 +148,7 @@ export default function HandoverPage() {
             </div>
           )}
           {ready && <div><button className="btn btn-primary"
-            disabled={busy || !expected.size || !!missing.length || !!unexpected.length}
+            disabled={busy || !expected.size || !!missing.length || !!unexpected.length || unanswered > 0}
             onClick={() => void handover()}>Подтвердить передачу водителю</button></div>}
         </section>
       )}

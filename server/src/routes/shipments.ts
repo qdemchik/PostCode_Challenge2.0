@@ -11,7 +11,7 @@ import { requestTripId } from './trips.js';
 export async function shipmentRoutes(app: FastifyInstance) {
   app.get('/api/shipments', async (req) => {
     const q = req.query as Record<string, string>;
-    let list = Object.values(getState().shipments).map(withDispatchDetails);
+    let list = Object.values(getState().shipments).map((shipment) => withDispatchDetails(shipment));
     if (q.eligible === 'true') list = list.filter((s) => s.isEligibleForDispatch);
     if (q.origin) list = list.filter((s) => s.origin === q.origin);
     if (q.status) list = list.filter((s) => s.status === q.status);
@@ -54,8 +54,9 @@ export async function shipmentRoutes(app: FastifyInstance) {
       saveSessionChange();
     }
     return {
-      ...withDispatchDetails(s),
+      ...withDispatchDetails(s, true),
       plannedTripName: s.plannedTripId ? state.trips[s.plannedTripId]?.name : undefined,
+      containerTripId: s.containerId ? state.containers[s.containerId]?.tripId : undefined,
     };
   });
 
@@ -91,6 +92,18 @@ export async function shipmentRoutes(app: FastifyInstance) {
         return value !== undefined && (typeof value !== 'string' || !value.trim());
       })) {
         return reply.code(400).send({ code: 'INVALID_SHIPMENT_DATA', message: 'Проверьте категорию и способ пересылки.' });
+      }
+      const route = req.body.operatorRoute;
+      const routeChanged = (index !== undefined && index !== s.destinationIndex) ||
+        (req.body.category !== undefined && req.body.category !== s.category) ||
+        (req.body.method !== undefined && req.body.method !== s.method);
+      const routeBeforeEdit = route === undefined ? undefined : withDispatchDetails(s, true);
+      const options = routeBeforeEdit?.routingDetails?.candidates ?? (s.operatorRoute ? [s.operatorRoute] : []);
+      const chosenRoute = options.find((candidate) =>
+        candidate.containerDirection === route?.containerDirection && candidate.waybillDirection === route?.waybillDirection);
+      if (route !== undefined && (!chosenRoute || routeChanged || !routeBeforeEdit?.isEligibleForDispatch || s.containerId)) {
+        return reply.code(409).send({ code: 'INVALID_OPERATOR_ROUTE',
+          message: 'Выберите доступное направление после сохранения реквизитов отправления.' });
       }
       if (s.containerId && (changedFlags.length ||
         (weight !== undefined && weight !== s.weightGrams) ||
@@ -129,6 +142,12 @@ export async function shipmentRoutes(app: FastifyInstance) {
         }
       };
       allowed.forEach((key) => applyField(key, req.body[key]));
+      if ((chosenRoute && chosenRoute !== s.operatorRoute) || (routeChanged && s.operatorRoute)) {
+        const oldValue = s.operatorRoute;
+        s.operatorRoute = chosenRoute;
+        addAudit({ entityType: 'shipment', entityId: s.barcode, action: 'field_edit',
+          field: 'Направление оператора', oldValue, newValue: chosenRoute });
+      }
       for (const key of changedFlags) {
         const oldValue = !!s.markFlags?.[key];
         const newValue = !!flags?.[key];
@@ -139,7 +158,7 @@ export async function shipmentRoutes(app: FastifyInstance) {
       s.status = s.containerId ? 'placed' : 'verified';
       s.verifiedAt = new Date().toISOString();
       saveSessionChange();
-      return withDispatchDetails(s);
+      return withDispatchDetails(s, true);
     }
   );
 
@@ -150,13 +169,17 @@ export async function shipmentRoutes(app: FastifyInstance) {
     s.verifiedAt = new Date().toISOString();
     addAudit({ entityType: 'shipment', entityId: s.barcode, action: 'verified' });
     saveSessionChange();
-    return withDispatchDetails(s);
+    return withDispatchDetails(s, true);
   });
 
-  app.post<{ Body: { barcode: string } }>('/api/containers/assign', async (req, reply) => {
+  app.post<{ Body: { barcode: string; preview?: boolean; confirmedContainerId?: string } }>('/api/containers/assign', async (req, reply) => {
     const barcode = (req.body?.barcode || '').trim();
     if (!barcode) return reply.code(400).send({ code: 'EMPTY', message: 'Укажите barcode' });
-    const result = assignShipment(barcode, requestTripId(req));
+    const { preview, confirmedContainerId } = req.body;
+    if (confirmedContainerId !== undefined && (typeof confirmedContainerId !== 'string' || !/^\d{16}$/.test(confirmedContainerId))) {
+      return reply.code(400).send({ code: 'INVALID_CONTAINER_ID', message: 'Введите 16-значный номер ёмкости.' });
+    }
+    const result = assignShipment(barcode, requestTripId(req), { preview: preview === true, confirmedContainerId });
     if (!result.ok) {
       return reply.code(result.errorCode === 'NOT_FOUND' ? 404 : 409).send(result);
     }

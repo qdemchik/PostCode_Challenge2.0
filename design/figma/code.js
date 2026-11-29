@@ -5,6 +5,7 @@ const palette = {
   base: '#101827', sidebar: '#131E30', surface: '#19263A', inset: '#121D2E',
   line: '#344560', text: '#F1F5FC', sub: '#B3C1D7', faint: '#92A7C4',
   blue: '#9ABFFF', blueSurface: '#223A60', primary: '#ADC8FF', primaryText: '#0D2448',
+  buttonPrimary: '#2563EB', buttonText: '#FFFFFF',
   green: '#7EE2B5', greenSurface: '#153C35', amber: '#FFCF81', amberSurface: '#423322',
   red: '#FFB4B8', redSurface: '#472A35',
 };
@@ -37,15 +38,13 @@ const icon = (name, x, y, tone = 'sub') => ({ type: 'icon', name, x, y, tone });
 const line = (x, y, w) => box('Разделитель', x, y, w, 1, 'line', null, 0);
 
 function button(label, x, y, w, to, style = 'primary') {
-  const fill = style === 'primary' ? 'primary' : style === 'disabled' ? 'inset' : 'surface';
-  const tone = style === 'primary' ? 'primaryText' : style === 'disabled' ? 'faint' : 'text';
+  const fill = style === 'primary' ? 'buttonPrimary' : style === 'disabled' ? 'inset' : 'surface';
   return [box(label, x, y, w, 44, fill, style === 'primary' ? null : 'line', 8, to),
-    text(label, x + 14, y + 12, 14, tone, 'Medium', w - 22)];
+    text(label, x + 14, y + 12, 14, 'buttonText', 'Medium', w - 22)];
 }
 
 function badge(label, x, y, w, tone = 'blue') {
-  return [box(label, x, y, w, 28, tone + 'Surface', null, 6),
-    text(label, x + 9, y + 6, 12, tone, 'Medium', w - 14)];
+  return [text(label, x + 9, y + 6, 12, tone, 'Medium', w - 14)];
 }
 
 function field(label, value, x, y, w, options = {}) {
@@ -102,7 +101,7 @@ function shell(active, title, subtitle, trip = 'Утренний рейс') {
     text('РАБОЧИЙ РЕЙС', 256, 11, 12, 'sub', 'Semi Bold', 150),
     ...button('Без рейса', 256, 30, 104, 'desk', 'secondary'),
     box(trip, 368, 30, 176, 44, 'blueSurface', null, 8, 'plan'),
-    text(trip, 382, 42, 14, 'text', 'Medium', 148),
+    text(trip, 382, 42, 14, 'buttonText', 'Medium', 148),
     ...button('Новый рейс', 1014, 30, 112, undefined, 'secondary'),
     ...button('Переименовать', 1134, 30, 140, undefined, 'secondary'),
     ...button('План рейса', 1282, 30, 126, 'plan', 'secondary'),

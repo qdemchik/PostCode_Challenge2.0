@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import cors from '@fastify/cors';
+import { createReadStream, existsSync, readdirSync } from 'node:fs';
 import { initSession, restoreSession, persistSession, enableSessionAutosave } from './services/store.js';
 import { preAssignContainers } from './services/assignment.js';
 import { shipmentRoutes } from './routes/shipments.js';
@@ -23,6 +24,28 @@ await reviewRoutes(app);
 await tripRoutes(app);
 
 app.get('/api/health', async () => ({ ok: true, service: 'outgoing-mail-mock' }));
+
+const webRoot = new URL('../../web/dist/', import.meta.url);
+const webIndex = new URL('index.html', webRoot);
+if (existsSync(webIndex)) {
+  const assetRoot = new URL('assets/', webRoot);
+  const mediaTypes: Record<string, string> = { js: 'text/javascript; charset=utf-8', css: 'text/css; charset=utf-8' };
+  for (const asset of readdirSync(assetRoot, { withFileTypes: true })) {
+    const type = mediaTypes[asset.name.split('.').pop() ?? ''];
+    if (!asset.isFile() || !type) continue;
+    app.get(`/assets/${asset.name}`, (_, reply) => reply.type(type)
+      .header('Cache-Control', 'public, max-age=31536000, immutable').send(createReadStream(new URL(asset.name, assetRoot))));
+  }
+  app.get('/', (_, reply) => reply.type('text/html; charset=utf-8').send(createReadStream(webIndex)));
+  app.setNotFoundHandler((request, reply) => {
+    const path = request.url.split('?')[0];
+    if ((request.method === 'GET' || request.method === 'HEAD') &&
+      !/^\/(api|assets)(\/|$)/.test(path) && request.headers.accept?.includes('text/html')) {
+      return reply.type('text/html; charset=utf-8').send(createReadStream(webIndex));
+    }
+    return reply.code(404).send({ code: 'NOT_FOUND', message: 'Маршрут не найден.' });
+  });
+}
 
 // bootstrap
 const sessionPath = process.env.POSTCODE_SESSION_FILE;

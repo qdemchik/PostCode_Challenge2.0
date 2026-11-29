@@ -29,9 +29,10 @@ function Barcode({ value }: { value: string }) {
   return <canvas ref={ref} className="document-barcode" role="img" aria-label={`Штрихкод ${value}`} />;
 }
 
-function LabelForm({ label }: { label: Label }) {
+function LabelForm({ label, copy }: { label: Label; copy: boolean }) {
   return (
     <article className="paper-document paper-label">
+      {copy && <div className="paper-watermark">Не для печати</div>}
       <h1>Ярлык почтовой ёмкости</h1>
       <div className="label-direction">Направление {label.directionId}</div>
       <p>{label.kind} · {label.category} · {label.packagingModel}</p>
@@ -53,9 +54,10 @@ function LabelForm({ label }: { label: Label }) {
   );
 }
 
-function WaybillForm({ waybill }: { waybill: Extract<Document, { type: 'waybill' }>['data'] }) {
+function WaybillForm({ waybill, copy }: { waybill: Extract<Document, { type: 'waybill' }>['data']; copy: boolean }) {
   return (
     <article className="paper-document">
+      {copy && <div className="paper-watermark">Не для печати</div>}
       <h1>Накладная ф.23а</h1>
       <p className="document-number">№ {waybill.id}</p>
       {waybill.cancellation && <p><strong>АННУЛИРОВАНА</strong> · {waybill.cancellation.reason}</p>}
@@ -95,6 +97,7 @@ export default function PrintDocument() {
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);
   const [paperPending, setPaperPending] = useState(false);
+  const [issuedHere, setIssuedHere] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -102,6 +105,7 @@ export default function PrintDocument() {
     setError('');
     setStatus('');
     setPaperPending(false);
+    setIssuedHere(false);
     const load = async () => {
       if (!id || (type !== 'label' && type !== 'waybill')) {
         setError('Неизвестный вид документа.');
@@ -126,8 +130,10 @@ export default function PrintDocument() {
     setError('');
     setStatus('');
     try {
-      await api.print(document.type, id);
-      setStatus('Демо-задание выполнено. Для бумажной копии или PDF откройте печать браузера.');
+      const result = await api.print(document.type, id);
+      setIssuedHere(true);
+      setPaperPending(false);
+      setStatus(result.job.copy ? 'Демо-задание для копии выполнено.' : 'Демо-задание выполнено. Повторное открытие доступно с водяным знаком.');
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Не удалось выполнить задание.');
     } finally {
@@ -139,6 +145,7 @@ export default function PrintDocument() {
     ? printEvidenceLabel(document.data.labelPrintEvidence, document.data.labelPrinted)
     : document?.type === 'waybill' ? printEvidenceLabel(document.data.printEvidence, !!document.data.printedAt) : undefined;
   const cancelled = document?.type === 'waybill' && document.data.status === 'cancelled';
+  const copy = issuedHere || (document?.type === 'label' ? !!document.data.labelPrinted : !!document?.data.printedAt);
 
   const confirmPaper = async () => {
     if (!document || !id || busy) return;
@@ -147,6 +154,7 @@ export default function PrintDocument() {
     try {
       await api.confirmPaperPrint(document.type, id);
       setPaperPending(false);
+      setIssuedHere(true);
       setStatus('Получение бумажного экземпляра подтверждено.');
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Не удалось подтвердить получение.');
@@ -164,8 +172,8 @@ export default function PrintDocument() {
             <>
               <button className="btn btn-primary" disabled={busy} onClick={() => {
                 window.print();
-                setPaperPending(true);
-              }}>Печать / PDF</button>
+                setPaperPending(!copy);
+              }}>{copy ? 'Копия / PDF' : 'Печать / PDF'}</button>
               <button className="btn btn-ghost" disabled={busy} onClick={submitPrintJob}>
                 {busy ? 'Отправка…' : 'Создать демо-задание'}
               </button>
@@ -185,8 +193,8 @@ export default function PrintDocument() {
         {status && <p role="status">{status}</p>}
         {!document && !error && <p role="status">Загрузка документа…</p>}
       </div>
-      {document?.type === 'label' && <LabelForm label={document.data} />}
-      {document?.type === 'waybill' && <WaybillForm waybill={document.data} />}
+      {document?.type === 'label' && <LabelForm label={document.data} copy={copy} />}
+      {document?.type === 'waybill' && <WaybillForm waybill={document.data} copy={copy} />}
     </div>
   );
 }

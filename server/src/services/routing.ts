@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
-import type { Shipment } from '../types/index.js';
+import type { Shipment, ShipmentRoute } from '../types/index.js';
+import { getState } from './store.js';
 
 type Rule = [string, string, string, string, string, string, number, string, string];
 const plan = JSON.parse(readFileSync(new URL('../../../data/routing-plan-114000.json', import.meta.url), 'utf8')) as {
@@ -29,12 +30,49 @@ for (const rule of plan.rules) {
 
 export function isEligibleForDispatch(shipment: Shipment, now = Date.now()): boolean {
   return shipment.origin === 'Возврат' || shipment.origin === 'Досылка почты' ||
-    (shipment.origin === 'Приём' && Date.parse(shipment.storageExpiresAt) <= now);
+    (shipment.origin === 'Приём' && (shipment.source !== 'storage' || Date.parse(shipment.storageExpiresAt) <= now));
 }
 
-export function withDispatchDetails(shipment: Shipment): Shipment {
-  const result = { ...shipment, isEligibleForDispatch: isEligibleForDispatch(shipment) };
+export function dispatchRefusal(shipment: Shipment): string {
+  return shipment.source === 'storage' && shipment.origin !== 'Приём'
+    ? 'не соответствует статусу: возврат, досылка или приём'
+    : shipment.source === 'storage' ? 'Срок хранения в кладовой не истёк.' : 'Отправление не допущено к вывозу.';
+}
+
+const allDirections = [...new Map(plan.rules.map((rule) => {
+  const [, , , , , , , containerDirection, waybillDirection] = rule;
+  return [`${containerDirection}|${waybillDirection}`, { containerDirection, waybillDirection }] as const;
+})).values()];
+const planCounts = new Map<string, number>();
+for (const [, , , , , , , container, waybill] of plan.rules) {
+  const key = `${container}|${waybill}`;
+  planCounts.set(key, (planCounts.get(key) ?? 0) + 1);
+}
+
+function suggestedRoute(candidates: ShipmentRoute[]) {
+  const counts = new Map<string, number>();
+  for (const shipment of Object.values(getState().shipments)) {
+    if (!shipment.containerId) continue;
+    const key = `${shipment.directionContainer}|${shipment.directionWaybill}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const key = (route: ShipmentRoute) => `${route.containerDirection}|${route.waybillDirection}`;
+  const byHistory = candidates.some((route) => counts.has(key(route)));
+  const frequency = byHistory ? counts : planCounts;
+  const suggested = [...candidates].sort((first, second) =>
+    (frequency.get(key(second)) ?? 0) - (frequency.get(key(first)) ?? 0) || key(first).localeCompare(key(second)))[0];
+  return { suggested, suggestionSource: byHistory ? 'history' as const : 'plan' as const };
+}
+
+export function withDispatchDetails(shipment: Shipment, includeOperatorOptions = false): Shipment {
+  const eligible = isEligibleForDispatch(shipment);
+  const result = { ...shipment, isEligibleForDispatch: eligible,
+    dispatchRefusal: eligible ? undefined : dispatchRefusal(shipment) };
   if (shipment.containerId) return result;
+  if (shipment.operatorRoute) return {
+    ...result, directionContainer: shipment.operatorRoute.containerDirection,
+    directionWaybill: shipment.operatorRoute.waybillDirection, routingIssue: undefined, routingDetails: undefined,
+  };
 
   const rank = shipment.mailRank ?? 'Без разряда';
   const key = [shipment.classification, shipment.kind, shipment.category, rank,
@@ -48,6 +86,8 @@ export function withDispatchDetails(shipment: Shipment): Shipment {
     matched.set(`${container}|${waybill}`, [container, waybill]);
   }
   const route = matched.size === 1 ? matched.values().next().value : undefined;
+  const candidates = matched.size || !includeOperatorOptions ? [...matched.values()]
+    .map(([containerDirection, waybillDirection]) => ({ containerDirection, waybillDirection })) : allDirections;
   return {
     ...result,
     directionContainer: route?.[0] ?? '',
@@ -56,7 +96,8 @@ export function withDispatchDetails(shipment: Shipment): Shipment {
     routingDetails: route ? undefined : {
       rank,
       countryCode: country,
-      candidates: [...matched.values()].map(([containerDirection, waybillDirection]) => ({ containerDirection, waybillDirection })),
+      candidates,
+      ...(includeOperatorOptions ? suggestedRoute(candidates) : {}),
     },
   };
 }

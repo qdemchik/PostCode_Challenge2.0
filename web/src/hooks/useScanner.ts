@@ -32,6 +32,7 @@ export function useScanner(
       const isInput =
         target?.tagName === 'INPUT' ||
         target?.tagName === 'TEXTAREA' ||
+        target?.tagName === 'SELECT' ||
         target?.isContentEditable;
 
       if (isInput && !isScanField) return;

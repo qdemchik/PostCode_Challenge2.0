@@ -8,6 +8,7 @@ import { shipmentRoutes } from '../src/routes/shipments.js';
 import { waybillRoutes } from '../src/routes/waybills.js';
 import { getState, initSession } from '../src/services/store.js';
 import { groupOfKind } from '../src/services/assignment.js';
+import type { Shipment } from '../src/types/index.js';
 
 let app: ReturnType<typeof Fastify>;
 const barcode = 'IN261116000001';
@@ -88,6 +89,7 @@ test('передача водителю сверяет полный состав
     method: 'POST', url: '/api/print/jobs', payload: { type: 'waybill', entityId: id },
   });
   expect(printedAgain.statusCode).toBe(200);
+  expect(printedAgain.json().job).toMatchObject({ status: 'done', copy: true });
   expect(getState().waybills[id].printEvidence?.source).toBe('paper');
   expect(getState().audit.some((item) => item.action === 'paper_print_confirmed')).toBe(true);
 });
@@ -188,7 +190,7 @@ test('повторное формирование включает только 
   expect((await form()).json().waybills).toEqual([]);
 });
 
-test('одна общая ф.23а объединяет ёмкости разных направлений', async () => {
+test('ф.23а формируются отдельно по направлениям накладной', async () => {
   const first = await assign(barcode);
   const otherCode = 'IN000000000001';
   const state = getState();
@@ -202,12 +204,13 @@ test('одна общая ф.23а объединяет ёмкости разны
     expect((await app.inject({ method: 'POST', url: `/api/containers/${id}/close` })).statusCode).toBe(200);
   }
   const response = await app.inject({ method: 'POST', url: '/api/waybills' });
-  expect(response.json().waybills).toHaveLength(1);
-  const waybill = response.json().waybills[0];
-  expect(waybill.containerIds).toEqual([first.id, second.id]);
-  expect(waybill.directionIds).toEqual([first.waybillDirectionId, second.waybillDirectionId].sort());
-  expect(waybill.totalWeightGrams).toBe(first.totalWeightGrams + second.totalWeightGrams);
-  for (const direction of waybill.directionIds) {
+  const waybills = response.json().waybills;
+  expect(waybills).toHaveLength(2);
+  expect(new Set(waybills.map((item: { id: string }) => item.id)).size).toBe(2);
+  for (const container of [first, second]) {
+    const direction = container.waybillDirectionId;
+    const waybill = waybills.find((item: { directionId: string }) => item.directionId === direction);
+    expect(waybill).toMatchObject({ containerIds: [container.id], directionIds: [direction], totalWeightGrams: container.totalWeightGrams });
     const search = await app.inject({ method: 'GET', url: '/api/search?direction=' + direction });
     expect(search.json().waybills.map((item: { id: string }) => item.id)).toEqual([waybill.id]);
   }
@@ -332,23 +335,25 @@ test('поиск оставляет отправление на проверке
   expect(container.totalWeightGrams).toBe(container.tareWeightGrams + 500);
 });
 
-test('отправление тяжелее лимита не создаёт перегруженную ёмкость', async () => {
-  const updated = await app.inject({
-    method: 'PATCH',
-    url: '/api/shipments/' + barcode,
-    payload: { weightGrams: 32_000 },
+test('если отправление EMS не помещается ни в одну тару по массе, создаётся группа РПО', async () => {
+  Object.assign(getState().shipments[barcode], {
+    kind: 'Отправление EMS', method: 'Авиа', destinationIndex: 901145, weightGrams: 500_000,
   });
-  expect(updated.statusCode).toBe(200);
+  const container = await assign(barcode);
+  expect(container).toMatchObject({ kind: 'группа РПО', tareWeightGrams: 0, totalWeightGrams: 500_000 });
+  expect(getState().shipments[barcode]).toMatchObject({ status: 'placed', containerId: container.id });
+  expect(Object.keys(getState().reviewQueue)).toEqual([]);
+});
 
-  const response = await app.inject({
-    method: 'POST',
-    url: '/api/containers/assign',
-    payload: { barcode },
+test('ошибочный ярлык не меняет состав целевой ёмкости', async () => {
+  const place = (payload: object) => app.inject({
+    method: 'POST', url: '/api/containers/assign', payload: { barcode, ...payload },
   });
-  expect(response.statusCode).toBe(409);
-  expect(response.json().errorCode).toBe('OVERWEIGHT');
-  expect(getState().containers).toEqual({});
-  expect(getState().shipments[barcode].status).toBe('verified');
+  const { container } = (await place({ preview: true })).json();
+  expect(getState().shipments[barcode].containerId).toBeUndefined();
+  expect((await place({ confirmedContainerId: '0000000000000000' })).json().errorCode).toBe('WRONG_CONTAINER');
+  expect(getState().containers[container.id].shipmentIds).toEqual([]);
+  expect((await place({ confirmedContainerId: container.id })).json().container.shipmentIds).toEqual([barcode]);
 });
 
 test('ошибочный ручной ввод и неизвестный ШПИ различаются', async () => {
@@ -396,7 +401,7 @@ test.each([
   { group: 'ПК с МПО', limit: 32_000, changes: {
     classification: 'Международная' as const, category: 'Заказное', method: 'Авиа', destinationIndex: 101000, countryCode: 'FR',
   } },
-])('мешок $group принимает ровно $limit г брутто и отклоняет превышение на 1 г', async ({ limit, changes }) => {
+])('брезентовый мешок $group принимает ровно $limit г брутто, при превышении подбирается другая тара', async ({ limit, changes }) => {
   const state = getState();
   const fixture = { ...state.shipments[barcode], ...changes, weightGrams: limit - 500 };
   state.shipments[barcode] = fixture;
@@ -404,12 +409,11 @@ test.each([
   expect(accepted).toMatchObject({ kind: 'мешок', packagingModel: 'Брезентовый', totalWeightGrams: limit, maxWeightGrams: limit });
   const extra = 'IN000000000004';
   state.shipments[extra] = { ...fixture, barcode: extra, weightGrams: fixture.weightGrams + 1 };
-  const rejected = await app.inject({
-    method: 'POST', url: '/api/containers/assign', payload: { barcode: extra },
-  });
-  expect(rejected.statusCode).toBe(409);
-  expect(rejected.json().errorCode).toBe('OVERWEIGHT');
-  expect(Object.keys(state.containers)).toEqual([accepted.id]);
+  const alternative = await assign(extra);
+  expect(alternative.id).not.toBe(accepted.id);
+  expect(alternative.packagingModel).not.toBe('Брезентовый');
+  expect(alternative.totalWeightGrams).toBeLessThanOrEqual(alternative.maxWeightGrams);
+  expect(state.containers[accepted.id].shipmentIds).toEqual([barcode]);
 });
 
 test('смена вида тары пересчитывает массу, ручной лимит не повышает справочный', async () => {
@@ -539,12 +543,15 @@ test('почтовые карточки и бандероль-комплект �
   expect(groupOfKind('EMS РТ')).toBe('EMS');
 });
 
-test('допуск к отправке пересчитывается по сроку хранения и типу', async () => {
+test('приём через регистрацию доступен сразу, для приёма из кладовой действует срок хранения', async () => {
   const shipment = getState().shipments[barcode];
   shipment.origin = 'Приём';
   shipment.storageExpiresAt = new Date(Date.now() + 60_000).toISOString();
   shipment.isEligibleForDispatch = true;
   const lookup = () => app.inject({ method: 'GET', url: '/api/shipments/' + barcode });
+  shipment.source = 'registration';
+  expect((await lookup()).json().isEligibleForDispatch).toBe(true);
+  shipment.source = 'storage';
   expect((await lookup()).json().isEligibleForDispatch).toBe(false);
   const blocked = await app.inject({
     method: 'POST', url: '/api/containers/assign', payload: { barcode },
@@ -554,6 +561,9 @@ test('допуск к отправке пересчитывается по ср�
   shipment.isEligibleForDispatch = false;
   expect((await lookup()).json().isEligibleForDispatch).toBe(true);
   shipment.storageExpiresAt = new Date(Date.now() + 60_000).toISOString();
+  shipment.origin = 'На хранении' as Shipment['origin'];
+  expect((await lookup()).json()).toMatchObject({ isEligibleForDispatch: false,
+    dispatchRefusal: 'не соответствует статусу: возврат, досылка или приём' });
   for (const origin of ['Досылка почты', 'Возврат'] as const) {
     shipment.origin = origin;
     expect((await lookup()).json().isEligibleForDispatch).toBe(true);
@@ -576,18 +586,28 @@ test('правка индекса пересчитывает маршрут, а 
   expect((await assign(barcode)).directionId).toBe('108993');
 });
 
-test('при конфликтующих правилах отправление остаётся на проверке', async () => {
+test('при конфликтующих правилах оператор выбирает направление из предложенных', async () => {
   const ambiguousBarcode = 'IN261116000219';
   const lookup = await app.inject({ method: 'GET', url: '/api/shipments/' + ambiguousBarcode });
   expect(lookup.json()).toMatchObject({ routingIssue: 'ROUTE_AMBIGUOUS', directionContainer: '' });
   expect(lookup.json().routingDetails.candidates).toHaveLength(2);
   expect(lookup.json().routingDetails.rank).toBe('Без разряда');
+  expect(lookup.json().routingDetails.suggested).toBeDefined();
   const rejected = await app.inject({
     method: 'POST', url: '/api/containers/assign', payload: { barcode: ambiguousBarcode },
   });
   expect(rejected.statusCode).toBe(409);
   expect(rejected.json().errorCode).toBe('ROUTE_AMBIGUOUS');
   expect(getState().containers).toEqual({});
+  const setRoute = (operatorRoute: object) => app.inject({
+    method: 'PATCH', url: '/api/shipments/' + ambiguousBarcode, payload: { operatorRoute },
+  });
+  expect((await setRoute({ containerDirection: '000000', waybillDirection: '000000' })).statusCode).toBe(409);
+  const selected = lookup.json().routingDetails.candidates[0];
+  expect((await setRoute(selected)).json()).toMatchObject({ operatorRoute: selected });
+  expect((await setRoute(selected)).statusCode).toBe(200);
+  const container = await assign(ambiguousBarcode);
+  expect(container).toMatchObject({ directionId: selected.containerDirection, waybillDirectionId: selected.waybillDirection });
 });
 
 test('перенос меняет обе ёмкости целиком и отклоняет повтор со старым источником', async () => {

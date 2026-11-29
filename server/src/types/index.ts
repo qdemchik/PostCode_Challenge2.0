@@ -1,6 +1,10 @@
 export type Origin = 'Приём' | 'Возврат' | 'Досылка почты';
 export type Source = 'registration' | 'self_service' | 'portal' | 'incoming' | 'storage';
 export type Classification = 'Внутренняя' | 'Международная';
+export interface ShipmentRoute {
+  containerDirection: string;
+  waybillDirection: string;
+}
 
 export type ShipmentStatus =
   | 'pending'
@@ -58,11 +62,15 @@ export interface Shipment {
   acceptedAt: string;
   storageExpiresAt: string;
   isEligibleForDispatch: boolean;
+  dispatchRefusal?: string;
   routingIssue?: 'ROUTE_NOT_FOUND' | 'ROUTE_AMBIGUOUS';
+  operatorRoute?: ShipmentRoute;
   routingDetails?: {
     rank: string;
     countryCode: string;
-    candidates: { containerDirection: string; waybillDirection: string }[];
+    candidates: ShipmentRoute[];
+    suggested?: ShipmentRoute;
+    suggestionSource?: 'history' | 'plan';
   };
   directionContainer: string;
   directionWaybill: string;
@@ -149,6 +157,7 @@ export interface PrintJob {
   createdAt: string;
   finishedAt?: string;
   retries: number;
+  copy?: boolean;
 }
 
 export interface AuditEntry {
@@ -205,6 +214,7 @@ export interface DispatchSummary {
   openContainerIds: string[];
   unprintedLabelIds: string[];
   undocumentedContainerIds: string[];
+  undocumentedByDirection: { directionId: string; containerIds: string[] }[];
   unprintedWaybillIds: string[];
   unconfirmedWaybillIds: string[];
   tripPlan?: TripPlan;

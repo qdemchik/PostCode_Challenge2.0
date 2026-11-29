@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { reviewReasons, type ReviewReason, type Shipment, type ShipmentMark } from '../../../server/src/types/index';
+import { reviewReasons, type Container, type ReviewReason, type Shipment, type ShipmentMark, type ShipmentRoute } from '../../../server/src/types/index';
 import { api, currentTripId } from '../api/client';
 import { useSession } from '../stores/session';
 import { useScanner } from '../hooks/useScanner';
 import { readDraft, saveDraft } from '../sessionDraft';
+import { readScanResults, recordScan, useScanResults } from '../scanResults';
 
-type ScanShipment = Shipment & { plannedTripName?: string };
+type ScanShipment = Shipment & { plannedTripName?: string; containerTripId?: string };
+const routeKey = (route: ShipmentRoute) => `${route.containerDirection}/${route.waybillDirection}`;
 
 const reviewFields = [
   ['recipientName', 'Получатель'],
@@ -42,6 +44,12 @@ export default function ScanPage() {
   const batchActive = useRef(false);
   const mounted = useRef(true);
   const [exceptionsOnly, setExceptionsOnly] = useState(false);
+  const [checkContainer, setCheckContainer] = useState(false);
+  const [target, setTarget] = useState<Container | null>(null);
+  const labelRef = useRef<HTMLInputElement>(null);
+  const scanResults = useScanResults(currentTripId());
+  const resultItems = Object.entries(scanResults);
+  const unanswered = resultItems.filter(([, result]) => result === 'pending').map(([barcode]) => barcode);
   const [queueKey] = useState(() => `postcode.offline-scans.${currentTripId()}`);
   const [offlineScans, setOfflineScans] = useState(() => readOfflineScans(queueKey));
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -85,14 +93,16 @@ export default function ScanPage() {
 
   useEffect(() => {
     if (review && !busy) {
-      if (fastMode && !showFields && confirmRef.current && !review.routingIssue && !reviewError) {
+      if (target) {
+        labelRef.current?.focus();
+      } else if (fastMode && !showFields && confirmRef.current && !review.routingIssue && !reviewError) {
         confirmRef.current.focus();
       } else {
         reviewRef.current?.focus();
       }
     }
     else if (!busy) focusScan();
-  }, [review, busy, fastMode, reviewError]);
+  }, [review, busy, fastMode, reviewError, target]);
 
   const playBeep = (ok: boolean) => {
     try {
@@ -123,10 +133,17 @@ export default function ScanPage() {
       return false;
     }
   };
+  const removeQueuedScan = (barcode: string) => {
+    const saved = readOfflineScans(queueKey);
+    if (saved.includes(barcode)) saveOfflineScans(saved.filter((item) => item !== barcode));
+  };
 
   const processCode = async (raw: string, fromSeries = false): Promise<boolean> => {
     const barcode = raw.trim().toUpperCase();
     if (!barcode || inFlight.current || review || (batchActive.current && !fromSeries)) return false;
+    const trip = currentTripId();
+    const track = exceptionsOnly || fromSeries || Object.hasOwn(readScanResults(trip), barcode);
+    if (track) recordScan(trip, barcode, 'pending');
     if (!navigator.onLine) {
       if (!exceptionsOnly || fromSeries) {
         setQueueStatus('Нет связи. Повторите запрос после подключения.');
@@ -143,12 +160,12 @@ export default function ScanPage() {
       }
       return false;
     }
-    const trip = currentTripId();
     inFlight.current = true;
     setBusy(true);
     setLastAssign(null);
     setLookupIssue(null);
     setAssignmentIssue(null);
+    setTarget(null);
     setDraftFields({});
     setShowFields(false);
     try {
@@ -157,13 +174,23 @@ export default function ScanPage() {
       setLastShipment(shipment);
       setReviewError('');
       setCode('');
-      if ((exceptionsOnly || fromSeries) && shipment.isEligibleForDispatch && !shipment.containerId &&
+      if (track && shipment.containerId && (shipment.containerTripId ?? '') === trip) {
+        recordScan(trip, barcode, 'placed');
+        removeQueuedScan(barcode);
+        setLastAssign(null);
+        setQueueStatus(`ШПИ ${barcode} уже вложен в ${shipment.containerId}.`);
+        return true;
+      }
+      let noAnswer = false;
+      if ((exceptionsOnly || fromSeries) && !checkContainer && shipment.isEligibleForDispatch && !shipment.containerId &&
         !shipment.routingIssue && (!shipment.plannedTripId || shipment.plannedTripId === trip)) {
         try {
           const result = await api.assign(barcode);
           if (trip !== currentTripId() || !mounted.current) return false;
           setLastAssign(result);
           setLastShipment(result.shipment);
+          if (track) recordScan(trip, barcode, 'placed');
+          removeQueuedScan(barcode);
           if (result.container) setLastPlacement({ barcode, containerId: result.container.id });
           setAutoCount((count) => count + 1);
           void Promise.allSettled([refreshStats(), refreshContainers()]);
@@ -171,11 +198,17 @@ export default function ScanPage() {
         } catch (error) {
           if (trip !== currentTripId() || !mounted.current) return false;
           const failure = error as { message?: string; body?: { errorCode?: string; errorMessage?: string } };
+          noAnswer = !failure.body?.errorCode;
+          if (noAnswer) {
+            setCode(barcode);
+            setQueueStatus(`Нет подтверждения вложения ${barcode}. Повторный поиск сначала проверит его статус.`);
+          }
           setReviewError(failure.body?.errorMessage || failure.message || 'Не удалось вложить отправление.');
           setAssignmentIssue(reviewReasons.find((reason) => reason === failure.body?.errorCode) ?? null);
         }
       }
-      setReview(shipment);
+      if (track && !noAnswer) recordScan(trip, barcode, 'answered');
+      if (!noAnswer) setReview(shipment);
       if (exceptionsOnly || fromSeries) playBeep(false);
       return false;
     } catch (e: any) {
@@ -184,6 +217,7 @@ export default function ScanPage() {
       setCode(barcode);
       setLastShipment(null);
       const reason = reviewReasons.find((value) => value === e.code);
+      if (track && e.status >= 400 && e.status < 500) recordScan(trip, barcode, 'answered');
       if (reason) setLookupIssue({ reason, message: e.message });
       showToast({
         type: 'error',
@@ -196,6 +230,23 @@ export default function ScanPage() {
       inFlight.current = false;
       setBusy(false);
     }
+  };
+
+  const submitScan = (raw: string) => {
+    const barcode = raw.trim().toUpperCase();
+    if (!barcode) return;
+    if (exceptionsOnly && (inFlight.current || batchActive.current || review)) {
+      const saved = readOfflineScans(queueKey);
+      recordScan(currentTripId(), barcode, 'pending');
+      if (!saved.includes(barcode) && (saved.length >= 100 || !saveOfflineScans([...saved, barcode]))) {
+        setQueueStatus(`ШПИ ${barcode} ожидает повторного поиска.`);
+      } else {
+        setQueueStatus(`ШПИ ${barcode} в очереди.`);
+      }
+      setCode('');
+      return;
+    }
+    void processCode(barcode);
   };
 
   const confirmShipment = async (event: FormEvent<HTMLFormElement>) => {
@@ -228,16 +279,27 @@ export default function ScanPage() {
       if (trip !== currentTripId()) return;
       setLastShipment(shipment);
       setReview(shipment);
-      const result = await api.assign(barcode);
+      if (checkContainer && !target) {
+        const proposal = await api.assign(barcode, { preview: true });
+        if (trip !== currentTripId() || !mounted.current) return;
+        setTarget(proposal.container);
+        void refreshContainers();
+        return;
+      }
+      const result = await api.assign(barcode, target ? { confirmedContainerId: String(values.get('containerLabel') ?? '').trim() } : undefined);
       if (trip !== currentTripId()) return;
       setLastAssign(result);
       setLastShipment(result.shipment);
       if (result.container) setLastPlacement({ barcode, containerId: result.container.id });
+      if (Object.hasOwn(readScanResults(trip), barcode)) recordScan(trip, barcode, 'placed');
+      removeQueuedScan(barcode);
+      setTarget(null);
       setReview(null);
       playBeep(true);
       showToast({
         type: 'success',
-        title: result.createdNew ? 'Новая ёмкость + вложение' : 'Вложено',
+        title: result.container?.kind === 'группа РПО' ? 'Зарегистрировано в группе РПО'
+          : result.createdNew ? 'Новая ёмкость + вложение' : 'Вложено',
         message: `${barcode} → ${result.container?.id}`,
         hint: result.createdNew
           ? 'Система создала ёмкость под направление'
@@ -259,6 +321,12 @@ export default function ScanPage() {
       setLastAssign(body);
       setReviewError(body.errorMessage || e.message);
       setAssignmentIssue(reviewReasons.find((value) => value === (body.errorCode || e.code)) ?? null);
+      if ((!e.status || e.status >= 500) && Object.hasOwn(readScanResults(trip), barcode)) {
+        recordScan(trip, barcode, 'pending');
+        setTarget(null);
+        setReview(null);
+        setCode(barcode);
+      }
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -269,8 +337,11 @@ export default function ScanPage() {
     if (inFlight.current) return;
     inFlight.current = true;
     setBusy(true);
+    const trip = currentTripId();
     try {
       await api.deferReview(barcode, reason);
+      if (Object.hasOwn(readScanResults(trip), barcode)) recordScan(trip, barcode, 'answered');
+      removeQueuedScan(barcode);
       setCode('');
       setReview(null);
       setLookupIssue(null);
@@ -281,6 +352,28 @@ export default function ScanPage() {
     } catch (error) {
       showToast({ type: 'error', title: 'Не удалось отложить отправление',
         message: error instanceof Error ? error.message : undefined });
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+    }
+  };
+
+  const saveOperatorRoute = async () => {
+    if (!review || inFlight.current) return;
+    const route = review.routingDetails?.candidates.find((option) => routeKey(option) === draftFields.operatorRoute);
+    if (!route) return;
+    const trip = currentTripId();
+    inFlight.current = true;
+    setBusy(true);
+    try {
+      const shipment = await api.patchShipment(review.barcode, { operatorRoute: route });
+      if (trip !== currentTripId() || !mounted.current) return;
+      setLastShipment(shipment);
+      setReview(shipment);
+      setReviewError('');
+      setAssignmentIssue(null);
+    } catch (error) {
+      setReviewError(error instanceof Error ? error.message : 'Не удалось сохранить направление.');
     } finally {
       inFlight.current = false;
       setBusy(false);
@@ -327,7 +420,7 @@ export default function ScanPage() {
           if (mounted.current) setQueueStatus(`Очередь остановлена на ${barcode}. Разберите отправление перед повтором.`);
           return;
         }
-        if (!mounted.current || !saveOfflineScans(readOfflineScans(queueKey).filter((item) => item !== barcode))) return;
+        if (!mounted.current) return;
       }
       setQueueStatus('Очередь отправлена.');
     } finally {
@@ -356,6 +449,9 @@ export default function ScanPage() {
     setBusy(true);
     try {
       await api.removeShipment(lastPlacement.barcode, lastPlacement.containerId);
+      if (Object.hasOwn(readScanResults(currentTripId()), lastPlacement.barcode)) {
+        recordScan(currentTripId(), lastPlacement.barcode, 'answered', true);
+      }
       setLastPlacement(null);
       setLastAssign(null);
       setLastShipment(null);
@@ -369,7 +465,7 @@ export default function ScanPage() {
     }
   };
 
-  useScanner((barcode) => { void processCode(barcode); }, { enabled: !review && !busy && !runningSeries });
+  useScanner(submitScan, { enabled: exceptionsOnly || (!review && !busy && !runningSeries) });
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.ctrlKey && !e.shiftKey && e.key.toLowerCase() === 'z' && !code && lastPlacement) {
@@ -377,7 +473,7 @@ export default function ScanPage() {
       void undoPlacement();
     } else if (e.key === 'Enter') {
       e.preventDefault();
-      processCode(code);
+      submitScan(code);
     }
   };
 
@@ -407,6 +503,33 @@ export default function ScanPage() {
           onChange={(event) => setExceptionsOnly(event.target.checked)} />
         Только исключения · автоматически подтверждать подходящие отправления
       </label>
+      <label className="flex">
+        <input type="checkbox" checked={checkContainer} disabled={busy || runningSeries || !!review}
+          onChange={(event) => setCheckContainer(event.target.checked)} />
+        Подтверждать вложение сканированием ярлыка ёмкости
+      </label>
+      <details>
+        <summary>Как подготовить отправления к сканированию</summary>
+        <p className="muted">Разложите отправления по типу и направлению, если они известны. Отложите тяжёлые, негабаритные
+          и отправления с нечитаемым ШПИ. Сканируйте по одной стопке и сверяйте итог перед следующей.</p>
+      </details>
+      {(exceptionsOnly || searchParams.has('series') || !!resultItems.length) && (
+        <section className="card stack" aria-label="Итог сканирования">
+          <p role="status">Отсканировано: {resultItems.length} · Вложено: {resultItems.filter(([, result]) => result === 'placed').length}
+            {' '}· Без ответа: {unanswered.length}</p>
+          {!!unanswered.length && (
+            <>
+              <p role="alert">Завершение рейса заблокировано. Повторите поиск ШПИ без ответа или передайте их на разбор.</p>
+              <ul className="dispatch-items">
+                {unanswered.map((barcode) => <li key={barcode}>
+                  <button type="button" className="btn btn-ghost mono" disabled={busy || runningSeries || !!review}
+                    onClick={() => void processCode(barcode)}>{barcode}</button>
+                </li>)}
+              </ul>
+            </>
+          )}
+        </section>
+      )}
       {autoCount > 0 && <p role="status">Автоматически вложено: {autoCount} · пропущено подтверждений: {autoCount}</p>}
       {(!online || offlineScans.length > 0 || queueStatus) && (
         <section className="card stack" aria-label="Очередь сканирования">
@@ -466,7 +589,7 @@ export default function ScanPage() {
           onKeyDown={onKeyDown}
           placeholder="IN261116000001 или международный ШПИ"
           autoComplete="off"
-          disabled={busy || !!review}
+          disabled={!exceptionsOnly && (busy || !!review || runningSeries)}
         />
         {!scanFocused && !busy && !runningSeries && !review && (
           <p className="muted">Поле сканирования вне фокуса. <button type="button" className="btn btn-ghost"
@@ -476,8 +599,8 @@ export default function ScanPage() {
         <div className="flex mt-4">
           <button
             className="btn btn-primary"
-            disabled={busy || !!review || !code.trim()}
-            onClick={() => processCode(code)}
+            disabled={(!exceptionsOnly && (busy || !!review || runningSeries)) || !code.trim()}
+            onClick={() => submitScan(code)}
           >
             Найти отправление
           </button>
@@ -495,9 +618,10 @@ export default function ScanPage() {
       {review && (
         <form className="card stack" onSubmit={confirmShipment} onChange={(event) => {
           const field = event.target as HTMLInputElement;
-          if (field.name) setDraftFields((current) => ({
+          if (field.name && field.name !== 'containerLabel') setDraftFields((current) => ({
             ...current, [field.name]: field.type === 'checkbox' ? (field.checked ? 'on' : '') : field.value,
           }));
+          if (target && field.name !== 'containerLabel') setTarget(null);
         }}>
           <h2 className="card-title" ref={reviewRef} tabIndex={-1}>Проверка отправления</h2>
           <div className="mono">{review.barcode}</div>
@@ -505,6 +629,7 @@ export default function ScanPage() {
           {fastMode && <div>{review.recipientName} · {review.city}, {review.destinationIndex} · {review.weightGrams} г</div>}
           <div className="muted">
             Источник: {review.source} · Направление: {review.directionContainer || 'требуется проверка'}
+            {review.operatorRoute && ' (выбрал оператор)'}
           </div>
           {review.containerId ? (
             <p role="status">Отправление уже вложено в ёмкость {review.containerId}.</p>
@@ -512,9 +637,7 @@ export default function ScanPage() {
             <p role="alert">Отправление запланировано на рейс «{review.plannedTripName ?? review.plannedTripId}». Переключите рабочий рейс.</p>
           ) : !review.isEligibleForDispatch ? (
             <p role="status">
-              {Number.isFinite(Date.parse(review.storageExpiresAt))
-                ? `Отправление на хранении до ${new Date(review.storageExpiresAt).toLocaleString('ru-RU', { timeZone: 'Europe/Moscow' })} (МСК).`
-                : 'Дата окончания хранения отсутствует или некорректна. Уточните её в источнике.'}
+              {review.dispatchRefusal ?? 'Отправление не допущено к вывозу.'}
             </p>
           ) : (
             <>
@@ -525,6 +648,7 @@ export default function ScanPage() {
               </button>
             )}
             <div hidden={fastMode && !showFields}>
+            <p className="muted">Изменение записывается в журнал, источнику не передаётся.</p>
             <div className="review-fields">
               {reviewFields.map(([field, label]) => (
                 <label key={field}>
@@ -563,21 +687,47 @@ export default function ScanPage() {
               ? 'По плану найдено несколько направлений. Проверьте индекс назначения.'
               : 'По плану направление не найдено. Проверьте индекс назначения.'}</p>
           )}
-          {review.routingDetails && (
-            <details open={review.routingIssue === 'ROUTE_AMBIGUOUS'}>
+          {review.routingDetails && review.isEligibleForDispatch && !belongsToAnotherTrip && (
+            <>
+            <details>
               <summary>Что проверил план направлений</summary>
               <p>Индекс {String(review.destinationIndex).padStart(6, '0')} · {review.classification} · код страны {review.routingDetails.countryCode}</p>
               <p>{review.kind} · {review.category} · {review.routingDetails.rank} · {review.method}</p>
-              {!!review.routingDetails.candidates.length && (
-                <ul>{review.routingDetails.candidates.map((candidate) => (
-                  <li key={`${candidate.containerDirection}/${candidate.waybillDirection}`}>
-                    Ёмкость {candidate.containerDirection} · ф.23а {candidate.waybillDirection}
-                  </li>
-                ))}</ul>
-              )}
             </details>
+            <div className="review-fields">
+              <label>Направление для вложения
+                <select name="operatorRoute" value={draftFields.operatorRoute ?? ''} disabled={busy}>
+                  <option value="">Выберите направление</option>
+                  {review.routingDetails.candidates.map((route) => (
+                    <option key={routeKey(route)} value={routeKey(route)}>
+                      Ёмкость {route.containerDirection} · ф.23а {route.waybillDirection}
+                      {review.routingDetails?.suggested && routeKey(route) === routeKey(review.routingDetails.suggested) ? ' · чаще всего' : ''}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            {review.routingDetails.suggested && <p className="muted">
+              {review.routingDetails.suggestionSource === 'history' ? 'Чаще всего по истории вложений' : 'Частый вариант по плану'}
+              {' '}· ёмкость {review.routingDetails.suggested.containerDirection}
+              {' '}· ф.23а {review.routingDetails.suggested.waybillDirection}.
+            </p>}
+            <button className="btn btn-ghost" type="button" disabled={busy || !draftFields.operatorRoute}
+              onClick={() => void saveOperatorRoute()}>Сохранить направление</button>
+            </>
           )}
           {reviewError && <p role="alert">{reviewError}</p>}
+          {target && (
+            <div className="review-fields">
+              <label>Ярлык ожидаемой ёмкости {target.id}
+                <input ref={labelRef} name="containerLabel" inputMode="numeric" pattern="[0-9]{16}"
+                  maxLength={16} autoComplete="off" required readOnly={busy} />
+              </label>
+              <button className="btn btn-ghost" type="button" disabled={busy} onClick={() => setTarget(null)}>
+                Подобрать ёмкость заново
+              </button>
+            </div>
+          )}
           <div className="flex">
             {!review.containerId && !belongsToAnotherTrip && review.isEligibleForDispatch && (
               <button ref={confirmRef} className="btn btn-primary" disabled={busy} onKeyDown={(event) => {
@@ -586,10 +736,10 @@ export default function ScanPage() {
                   if (!event.repeat) event.currentTarget.form?.requestSubmit();
                 }
               }}>
-                {busy ? 'Вложение…' : 'Подтвердить и вложить'}
+                {busy ? 'Вложение…' : checkContainer && !target ? 'Подобрать ёмкость' : 'Подтвердить и вложить'}
               </button>
             )}
-            {!review.containerId && !belongsToAnotherTrip && reviewReason && (
+            {!review.containerId && !belongsToAnotherTrip && reviewReason && !review.routingIssue && (
               <button type="button" className="btn btn-ghost" disabled={busy}
                 onClick={() => void deferShipment(review.barcode, reviewReason)}>
                 Отложить на разбор

@@ -6,6 +6,18 @@ import { isEligibleForDispatch } from '../services/routing.js';
 import { requestTripId } from './trips.js';
 import { describeTripPlan } from '../services/tripPlan.js';
 import { containerShipments } from '../services/assignment.js';
+import type { Container } from '../types/index.js';
+
+function containersByDirection(containers: Container[]) {
+  const groups = new Map<string, Container[]>();
+  for (const container of containers) {
+    const direction = container.waybillDirectionId || container.directionId;
+    const group = groups.get(direction) ?? [];
+    group.push(container);
+    groups.set(direction, group);
+  }
+  return [...groups.entries()].sort(([first], [second]) => first.localeCompare(second));
+}
 
 export async function waybillRoutes(app: FastifyInstance) {
   app.get('/api/dispatch-summary', async (req): Promise<DispatchSummary> => {
@@ -16,6 +28,7 @@ export async function waybillRoutes(app: FastifyInstance) {
     const containers = Object.values(state.containers).filter((container) => container.tripId === tripId &&
       !container.parentContainerId && (container.shipmentIds.length || container.childContainerIds?.length));
     const closed = containers.filter((container) => container.status === 'closed');
+    const undocumented = closed.filter((container) => !documented.has(container.id));
     const reviewCounts: DispatchSummary['reviewCounts'] = {};
     const underReview = new Set<string>();
     for (const item of Object.values(state.reviewQueue)) {
@@ -31,7 +44,10 @@ export async function waybillRoutes(app: FastifyInstance) {
       reviewCounts,
       openContainerIds: containers.filter((container) => container.status === 'open').map((container) => container.id),
       unprintedLabelIds: closed.filter((container) => !container.labelPrinted).map((container) => container.id),
-      undocumentedContainerIds: closed.filter((container) => !documented.has(container.id)).map((container) => container.id),
+      undocumentedContainerIds: undocumented.map((container) => container.id),
+      undocumentedByDirection: containersByDirection(undocumented).map(([directionId, items]) => ({
+        directionId, containerIds: items.map((container) => container.id),
+      })),
       unprintedWaybillIds: waybills.filter((waybill) => waybill.status === 'formed' || waybill.status === 'error').map((waybill) => waybill.id),
       unconfirmedWaybillIds: waybills.filter((waybill) => waybill.status === 'printed').map((waybill) => waybill.id),
       tripPlan: tripId ? describeTripPlan(tripId) : undefined,
@@ -150,7 +166,7 @@ export async function waybillRoutes(app: FastifyInstance) {
     return waybill;
   });
 
-  /** Общая накладная ф.23а на ещё не оформленные закрытые ёмкости. */
+  /** По одной ф.23а на направление накладной среди выбранных закрытых ёмкостей. */
   app.post<{ Body: { containerIds?: string[] } }>('/api/waybills', async (req, reply) => {
     const state = getState();
     const tripId = requestTripId(req);
@@ -162,7 +178,8 @@ export async function waybillRoutes(app: FastifyInstance) {
     )) {
       return reply.code(400).send({ code: 'INVALID_CONTAINER_IDS', message: 'Выберите ёмкости для накладной.' });
     }
-    const closed = Object.values(state.containers).filter((c) => c.tripId === tripId && c.status === 'closed' && !c.parentContainerId);
+    const closed = Object.values(state.containers).filter((c) => c.tripId === tripId && c.status === 'closed' &&
+      !c.parentContainerId && (c.shipmentIds.length || c.childContainerIds?.length));
     if (closed.length === 0 && requested === undefined) {
       return {
         ok: false,
@@ -186,27 +203,27 @@ export async function waybillRoutes(app: FastifyInstance) {
     const list = selected.map((id) => state.containers[id]);
     if (!list.length) return { ok: true, waybills: [] };
 
-    const directionIds = [...new Set(list.map((c) => c.waybillDirectionId || c.directionId))].sort();
-    const id = makeDocumentId('114000', [...Object.keys(state.containers), ...Object.keys(state.waybills)]);
-    const containerShipmentCounts = Object.fromEntries(list.map((c) => [c.id, containerShipments(c).length]));
-    const waybill: Waybill = {
-      id,
-      tripId,
-      directionId: directionIds[0],
-      directionIds,
-      containerIds: list.map((c) => c.id),
-      containerShipmentCounts,
-      replacesWaybillIds: history.filter((w) => w.status === 'cancelled' && w.containerIds.some((id) => selected.includes(id))).map((w) => w.id),
-      status: 'formed',
-      createdAt: new Date().toISOString(),
-      opsIndex: '114000',
-      totalContainers: list.length,
-      totalShipments: Object.values(containerShipmentCounts).reduce((sum, count) => sum + count, 0),
-      totalWeightGrams: list.reduce((sum, c) => sum + c.totalWeightGrams, 0),
-    };
-    state.waybills[id] = waybill;
-    addAudit({ entityType: 'waybill', entityId: id, action: 'formed' });
+    const usedIds = [...Object.keys(state.containers), ...Object.keys(state.waybills)];
+    const at = new Date().toISOString();
+    const waybills = containersByDirection(list).map(([directionId, group]): Waybill => {
+      const id = makeDocumentId('114000', usedIds);
+      usedIds.push(id);
+      const containerIds = group.map((container) => container.id);
+      const groupIds = new Set(containerIds);
+      const containerShipmentCounts = Object.fromEntries(group.map((container) => [container.id, containerShipments(container).length]));
+      return {
+        id, tripId, directionId, directionIds: [directionId], containerIds, containerShipmentCounts,
+        replacesWaybillIds: history.filter((w) => w.status === 'cancelled' && w.containerIds.some((id) => groupIds.has(id))).map((w) => w.id),
+        status: 'formed', createdAt: at, opsIndex: '114000', totalContainers: group.length,
+        totalShipments: Object.values(containerShipmentCounts).reduce((sum, count) => sum + count, 0),
+        totalWeightGrams: group.reduce((sum, container) => sum + container.totalWeightGrams, 0),
+      };
+    });
+    for (const waybill of waybills) {
+      state.waybills[waybill.id] = waybill;
+      addAudit({ entityType: 'waybill', entityId: waybill.id, action: 'formed' });
+    }
     saveSessionChange();
-    return { ok: true, waybills: [waybill] };
+    return { ok: true, waybills };
   });
 }

@@ -92,7 +92,7 @@ export default function DemoPanel() {
             Автовложение мешков в контейнер
           </label>
           <div className="demo-reset">
-            <button className="btn btn-ghost demo-reset-button" disabled={busy} onClick={reset}
+            <button className="btn btn-ghost" disabled={busy} onClick={reset}
               aria-describedby="demo-reset-hint">
               Сбросить демо-сессию
             </button>

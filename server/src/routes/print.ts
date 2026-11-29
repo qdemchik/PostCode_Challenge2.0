@@ -3,6 +3,23 @@ import { getState, addAudit, saveSessionChange } from '../services/store.js';
 import { makeId } from '../utils/id.js';
 import type { PrintJob } from '../types/index.js';
 
+function alreadyPrinted(type: PrintJob['type'], entityId: string): boolean {
+  const state = getState();
+  return type === 'label' ? !!state.containers[entityId]?.labelPrinted : !!state.waybills[entityId]?.printedAt;
+}
+
+function completePrintJob(job: PrintJob) {
+  job.copy = alreadyPrinted(job.type, job.entityId);
+  job.status = 'done';
+  job.finishedAt = new Date().toISOString();
+  job.errorMessage = undefined;
+  if (job.copy) {
+    addAudit({ entityType: job.type === 'label' ? 'container' : 'waybill', entityId: job.entityId, action: 'copy_printed' });
+  } else {
+    recordPrint(job.type, job.entityId);
+  }
+}
+
 function recordPrint(type: PrintJob['type'], entityId: string, source: 'paper' | 'demo' = 'demo') {
   const state = getState();
   const evidence = { source, at: new Date().toISOString() };
@@ -83,12 +100,8 @@ export async function printRoutes(app: FastifyInstance) {
         });
       }
 
-      // успех
-      job.status = 'done';
-      job.finishedAt = new Date().toISOString();
+      completePrintJob(job);
       state.printJobs.unshift(job);
-
-      recordPrint(type, entityId);
       saveSessionChange();
 
       return { ok: true, job };
@@ -123,12 +136,9 @@ export async function printRoutes(app: FastifyInstance) {
       });
     }
 
-    job.status = 'done';
-    job.finishedAt = new Date().toISOString();
+    if (job.status === 'done') return { ok: true, job };
     job.retries += 1;
-    job.errorMessage = undefined;
-
-    recordPrint(job.type, job.entityId);
+    completePrintJob(job);
     saveSessionChange();
     return { ok: true, job };
   });

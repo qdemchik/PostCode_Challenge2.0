@@ -74,8 +74,8 @@ export const api = {
     }),
   verifyShipment: (barcode: string) =>
     request<any>(`/shipments/${encodeURIComponent(barcode)}/verify`, { method: 'POST' }),
-  assign: (barcode: string) =>
-    request<any>('/containers/assign', { method: 'POST', body: JSON.stringify({ barcode }) }),
+  assign: (barcode: string, placement?: { preview?: boolean; confirmedContainerId?: string }) =>
+    request<any>('/containers/assign', { method: 'POST', body: JSON.stringify({ barcode, ...placement }) }),
   removeShipment: (barcode: string, containerId?: string) =>
     request<any>('/containers/remove-shipment', {
       method: 'POST',

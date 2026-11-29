@@ -6,6 +6,7 @@ import { api, currentTripId } from '../api/client';
 import { useSession } from '../stores/session';
 import { reviewLabels } from './ReviewPage';
 import { printEvidenceLabel } from '../printEvidence';
+import { pendingScans, useScanResults } from '../scanResults';
 
 const statusLabel: Record<DocumentStatus, string> = {
   formed: 'Сформирована',
@@ -46,8 +47,12 @@ export default function FinishPage() {
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [reason, setReason] = useState('');
   const [cancelBusy, setCancelBusy] = useState(false);
+  const scanResults = useScanResults(currentTripId());
+  const unanswered = Object.values(scanResults).filter((result) => result === 'pending').length;
   const available = summary?.undocumentedContainerIds ?? [];
   const selected = chosen === null ? available : available.filter((id) => chosen.includes(id));
+  const directionGroups = summary?.undocumentedByDirection ?? [];
+  const selectedCount = directionGroups.filter((group) => group.containerIds.some((id) => selected.includes(id))).length;
 
   const reload = async () => {
     setLoading(true);
@@ -66,6 +71,7 @@ export default function FinishPage() {
   useEffect(() => { void reload(); }, []);
 
   const formWaybills = async () => {
+    if (pendingScans(currentTripId()).length) return;
     setBusy(true);
     try {
       const res = await api.createWaybills(selected);
@@ -94,6 +100,7 @@ export default function FinishPage() {
   };
 
   const markReady = async (id: string) => {
+    if (pendingScans(currentTripId()).length) return;
     setReadyId(id);
     try {
       await api.markWaybillReady(id);
@@ -127,6 +134,7 @@ export default function FinishPage() {
     <div className="page-stack finish-page">
       <h1 style={{ margin: 0, fontSize: 22 }}>Завершение · накладные ф.23а</h1>
       <p className="muted">Закройте все ёмкости, сформируйте и напечатайте накладные, отметьте готовность к вывозу.</p>
+      {!!unanswered && <p role="alert">Завершение заблокировано: {unanswered} ШПИ без ответа. <Link to="/scan">Вернуться к сканам</Link></p>}
 
       {summary?.tripPlan && <TripDeparture tripId={currentTripId()}
         remaining={summary.tripPlan.items.filter((item) => item.status !== 'packed').length} />}
@@ -179,22 +187,26 @@ export default function FinishPage() {
           {!!available.length && (
             <details>
               <summary>Ёмкости для ф.23а · выбрано {selected.length} из {available.length}</summary>
-              <ul className="dispatch-items">
-                {available.map((id) => (
-                  <li key={id}>
-                    <label>
-                      <input type="checkbox" checked={selected.includes(id)} disabled={busy || loading}
-                        onChange={(event) => setChosen(event.target.checked ? [...selected, id] : selected.filter((value) => value !== id))} />
-                      <span className="mono"> {id}</span>
-                    </label>
-                  </li>
+              <div className="stack">
+                {directionGroups.map(({ directionId, containerIds }) => (
+                  <fieldset key={directionId}>
+                    <legend>Направление ф.23а {directionId}</legend>
+                    {containerIds.map((id) => (
+                      <label className="flex" key={id}>
+                        <input type="checkbox" checked={selected.includes(id)} disabled={busy || loading}
+                          onChange={(event) => setChosen(event.target.checked ? [...selected, id] : selected.filter((value) => value !== id))} />
+                        <span className="mono">{id}</span>
+                      </label>
+                    ))}
+                  </fieldset>
                 ))}
-              </ul>
+              </div>
             </details>
           )}
-          <div><button className="btn btn-primary" disabled={busy || loading || cancelBusy || !selected.length}
+          <div><button className="btn btn-primary" disabled={busy || loading || cancelBusy || !selected.length || unanswered > 0}
             aria-describedby={summary && !selected.length ? 'waybill-formation-hint' : undefined}
             onClick={formWaybills}>{busy ? 'Формирование…' : 'Сформировать ф.23а'}</button></div>
+          {!!selectedCount && <p className="muted">Будет сформировано накладных: {selectedCount}.</p>}
           {summary && !selected.length && (
             <p id="waybill-formation-hint" className="muted">
               {available.length
@@ -260,7 +272,7 @@ export default function FinishPage() {
                         {w.status === 'handed_over' ? 'Состав передачи' : 'Сверить и передать'}
                       </Link>
                     ) : w.status !== 'cancelled' && (
-                      <button className="btn btn-ghost" disabled={readyId !== null || busy} onClick={() => void markReady(w.id)}>
+                      <button className="btn btn-ghost" disabled={readyId !== null || busy || unanswered > 0} onClick={() => void markReady(w.id)}>
                         Подтвердить готовность
                       </button>
                     )}
